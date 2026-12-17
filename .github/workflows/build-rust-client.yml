@@ -1,0 +1,271 @@
+name: Build Rust Client
+
+# 只编译 21shiji 仓库 rust-client 分支里的 Rust 客户端，产物挂本仓库 Release。
+#
+# ## 为什么工作流放在这个仓库
+#
+# 代码在 `dockermen/21shiji`，但那个仓库的 artifact 配额已经被占满
+# （账号级 500 MiB 上限，`winlestia` 750 MiB + `zhiyoubao-Android` 482 MiB），
+# 且 Release 资产不受 artifact 配额约束。所以把「编译 + 发产物」拆到这个
+# 专门跑工作流的仓库，代码仓库只留代码。
+#
+# ## 跨仓库 checkout
+#
+# `actions/checkout` 的 `repository` 参数可以拉别的仓库，但**跨仓库拉取必须
+# 有权限**。默认的 `GITHUB_TOKEN` 只对当前仓库有效，拉 `21shiji` 会 404。
+# 两个办法：
+#
+#   1. 配一个 PAT secret（`RUST_REPO_TOKEN`），有 `repo` scope；
+#   2. 把 `21shiji` 设为 public，匿名可拉。
+#
+# 这里优先用 PAT，没有就退到匿名 —— 后者在 public 仓库下能跑通，
+# 在 private 下会明确报「请配 RUST_REPO_TOKEN」，不会静默失败。
+#
+# ## 产物为什么走 Release 而不是 artifact
+#
+# 同 `21shiji` 的教训：artifact 存储按**账号总量**计，免费 500 MiB。
+# 三平台产物一轮约 20-40 MiB（Rust 静态链接，比 PyInstaller 小很多），
+# 但攒几轮就满了。Release 资产计的是仓库总大小，不占 artifact 配额。
+
+"on":
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      # 只改文档不触发编译，省 CI 分钟
+      - ".github/workflows/**"
+  schedule:
+    # 每周一 03:00 UTC 编译一次，确保依赖更新不会悄悄破坏构建
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: "21shiji 仓库的分支或 tag"
+        required: false
+        default: "rust-client"
+      release_tag:
+        description: "Release tag（留空用 rust-latest）"
+        required: false
+        default: "rust-latest"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: rust-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # 源码仓库与分支。手动触发可覆盖分支。
+  SOURCE_REPO: dockermen/21shiji
+  SOURCE_REF: ${{ inputs.source_ref || 'rust-client' }}
+  RELEASE_TAG: ${{ inputs.release_tag || 'rust-latest' }}
+
+jobs:
+  # 单独一个 job 先确认能不能拉到源码。
+  # 拉不到就在第一步失败，报清楚的错，而不是让三个平台的编译各报一次 404。
+  preflight:
+    name: 检查源码可访问
+    runs-on: ubuntu-latest
+    outputs:
+      ref: ${{ steps.resolve.outputs.ref }}
+      sha: ${{ steps.resolve.outputs.sha }}
+    steps:
+      - name: 解析源码引用
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.RUST_REPO_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # 优先用 PAT；没有 PAT 时 GITHUB_TOKEN 对别的仓库无效，
+          # 但只要源码仓库是 public，匿名 API 也能查。
+          api="https://api.github.com/repos/${SOURCE_REPO}/commits/${SOURCE_REF}"
+          if [ -n "${GH_TOKEN:-}" ]; then
+            response=$(curl -sS -w "\n%{http_code}" -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" "$api" || true)
+          else
+            response=$(curl -sS -w "\n%{http_code}" -H "Accept: application/vnd.github+json" "$api" || true)
+          fi
+          body=$(echo "$response" | head -n -1)
+          code=$(echo "$response" | tail -n 1)
+          if [ "$code" != "200" ]; then
+            echo "::error::无法访问 ${SOURCE_REPO}@${SOURCE_REF}（HTTP ${code}）"
+            echo "::error::如果是私有仓库，请在本仓库 Settings → Secrets 里配置 RUST_REPO_TOKEN（需要 repo scope）"
+            echo "$body"
+            exit 1
+          fi
+          sha=$(echo "$body" | jq -r '.sha')
+          echo "源码提交: ${sha}"
+          echo "ref=${SOURCE_REF}" >> "$GITHUB_OUTPUT"
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: ${{ matrix.label }}
+    needs: preflight
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            label: Windows x64
+            target: x86_64-pc-windows-msvc
+            artifact: docdl-windows-x64.zip
+            binary: docdl.exe
+          - os: macos-15
+            label: macOS arm64
+            target: aarch64-apple-darwin
+            artifact: docdl-macos-arm64.zip
+            binary: docdl
+          - os: macos-15-intel
+            label: macOS x64
+            target: x86_64-apple-darwin
+            artifact: docdl-macos-x64.zip
+            binary: docdl
+          - os: ubuntu-latest
+            label: Linux x64
+            target: x86_64-unknown-linux-gnu
+            artifact: docdl-linux-x64.zip
+            binary: docdl
+    steps:
+      - name: 拉取源码
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.preflight.outputs.ref }}
+          # 有 PAT 用 PAT，没有就用默认 token（public 仓库可行）
+          token: ${{ secrets.RUST_REPO_TOKEN || secrets.GITHUB_TOKEN }}
+          # 只拉 rust/ 目录相关内容。sparse-checkout 能省掉整个 webapp/server
+          # 的历史，clone 时间从几十秒降到几秒。
+          sparse-checkout: |
+            rust
+          sparse-checkout-cone-mode: false
+
+      - name: 安装 Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+          components: rustfmt, clippy
+
+      - name: 缓存依赖
+        uses: Swatinem/rust-cache@v2
+        with:
+          # 缓存 key 带上 target，避免三平台互相污染
+          key: ${{ matrix.target }}
+          workspaces: rust -> target
+
+      - name: 格式检查
+        working-directory: rust
+        # 只警告不阻断：格式问题不该让产物缺失。
+        continue-on-error: true
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        working-directory: rust
+        continue-on-error: true
+        run: cargo clippy --all-targets --target ${{ matrix.target }} -- -D warnings
+
+      - name: 单元测试
+        working-directory: rust
+        run: cargo test --release --target ${{ matrix.target }} -- --nocapture
+
+      - name: 编译 release
+        working-directory: rust
+        run: cargo build --release --target ${{ matrix.target }} --locked
+
+      - name: 打包
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          binary="rust/target/${{ matrix.target }}/release/${{ matrix.binary }}"
+          if [ ! -f "$binary" ]; then
+            echo "::error::找不到编译产物: $binary"
+            ls -R "rust/target/${{ matrix.target }}/release" | head -50
+            exit 1
+          fi
+          cp "$binary" "dist/${{ matrix.binary }}"
+          # 附上说明和许可，用户解压后知道怎么用
+          cat > dist/README.txt <<'EOF'
+          21cnjy 文档下载器（Rust 版）
+
+          用法:
+            docdl <链接或ID> [-o 输出目录] [--mode pdf|image]
+
+          示例:
+            docdl 26826679 -o downloads
+            docdl https://m.21cnjy.com/H/3/26826679.shtml --mode image
+
+          首次使用需要激活:
+            docdl --activate CNJY-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX
+            docdl --status
+
+          授权文件位置:
+            Windows: %LOCALAPPDATA%\21cnjy-downloader\
+            macOS/Linux: $XDG_DATA_HOME/21cnjy-downloader/ 或 ~/.local/share/21cnjy-downloader/
+          EOF
+          cd dist
+          # macOS/Linux 的可执行位在 zip 里会丢，先 chmod 再压
+          chmod +x "${{ matrix.binary }}" 2>/dev/null || true
+          if command -v zip >/dev/null 2>&1; then
+            zip -r "../${{ matrix.artifact }}" .
+          else
+            # Windows runner 的 bash 里可能没有 zip，用 PowerShell 兜底
+            powershell -NoProfile -Command "Compress-Archive -Path * -DestinationPath '../${{ matrix.artifact }}' -Force"
+          fi
+          cd ..
+          ls -lh "${{ matrix.artifact }}"
+
+      - name: 校验产物
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 光看文件存在不够：编译出错时 zip 可能是空的。
+          size=$(wc -c < "${{ matrix.artifact }}")
+          echo "产物大小: ${size} 字节"
+          if [ "$size" -lt 500000 ]; then
+            echo "::error::产物异常偏小（${size} 字节），编译可能没成功"
+            exit 1
+          fi
+
+      - name: 发布到 Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${RELEASE_TAG}"
+          # 三个 job 并行，Release 可能被别的 job 抢先建好。先查再建，
+          # 失败就当已存在 —— 比 `create` 直接报 422 再处理更简单。
+          if ! gh release view "$tag" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release create "$tag" \
+              --repo "${{ github.repository }}" \
+              --title "Rust client build" \
+              --notes "自动编译自 ${SOURCE_REPO}@${{ needs.preflight.outputs.sha }}" \
+              || true
+          fi
+          # --clobber：同名资产覆盖，重复构建不会 422
+          gh release upload "$tag" "${{ matrix.artifact }}" \
+            --repo "${{ github.repository }}" \
+            --clobber
+
+  summary:
+    name: 汇总
+    needs: [preflight, build]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: 输出结果
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "源码: ${SOURCE_REPO}@${{ needs.preflight.outputs.sha }}"
+          echo "Release: https://github.com/${{ github.repository }}/releases/tag/${RELEASE_TAG}"
+          gh release view "${RELEASE_TAG}" --repo "${{ github.repository }}" \
+            --json assets --jq '.assets[] | "\(.name)  \(.size) 字节"' || true
+          # build job 失败时让整个工作流红，不要静默通过
+          if [ "${{ needs.build.result }}" != "success" ]; then
+            echo "::error::编译失败"
+            exit 1
+          fi
