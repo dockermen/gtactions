@@ -1,6 +1,7 @@
 name: Build Rust Client
 
-# 只编译 21shiji 仓库 rust-client 分支里的 Rust 客户端，产物挂本仓库 Release。
+# 只编译 21shiji 仓库 rust-client 分支里的 Rust 客户端（docdl 命令行 + docdl-gui 桌面窗口），
+# 产物挂本仓库 Release。
 #
 # ## 为什么工作流放在这个仓库
 #
@@ -113,21 +114,25 @@ jobs:
             target: x86_64-pc-windows-msvc
             artifact: docdl-windows-x64.zip
             binary: docdl.exe
+            gui_binary: docdl-gui.exe
           - os: macos-15
             label: macOS arm64
             target: aarch64-apple-darwin
             artifact: docdl-macos-arm64.zip
             binary: docdl
+            gui_binary: docdl-gui
           - os: macos-15-intel
             label: macOS x64
             target: x86_64-apple-darwin
             artifact: docdl-macos-x64.zip
             binary: docdl
+            gui_binary: docdl-gui
           - os: ubuntu-latest
             label: Linux x64
             target: x86_64-unknown-linux-gnu
             artifact: docdl-linux-x64.zip
             binary: docdl
+            gui_binary: docdl-gui
     steps:
       - name: 拉取源码
         uses: actions/checkout@v4
@@ -140,6 +145,7 @@ jobs:
           # 的历史，clone 时间从几十秒降到几秒。
           sparse-checkout: |
             rust
+            assets
           sparse-checkout-cone-mode: false
 
       - name: 安装 Rust
@@ -154,6 +160,13 @@ jobs:
           # 缓存 key 带上 target，避免三平台互相污染
           key: ${{ matrix.target }}
           workspaces: rust -> target
+
+      - name: 安装 Linux 图形依赖
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libx11-dev libgl1-mesa-dev libegl1-mesa-dev
 
       - name: 格式检查
         working-directory: rust
@@ -179,27 +192,71 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          binary="rust/target/${{ matrix.target }}/release/${{ matrix.binary }}"
-          if [ ! -f "$binary" ]; then
-            echo "::error::找不到编译产物: $binary"
-            ls -R "rust/target/${{ matrix.target }}/release" | head -50
-            exit 1
-          fi
+          release_dir="rust/target/${{ matrix.target }}/release"
+          binary="$release_dir/${{ matrix.binary }}"
+          gui_binary="$release_dir/${{ matrix.gui_binary }}"
+          for file in "$binary" "$gui_binary"; do
+            if [ ! -f "$file" ]; then
+              echo "::error::找不到编译产物: $file"
+              ls "$release_dir" | head -80
+              exit 1
+            fi
+          done
           cp "$binary" "dist/${{ matrix.binary }}"
-          # 附上说明和许可，用户解压后知道怎么用
+          cp "$gui_binary" "dist/${{ matrix.gui_binary }}"
+          # macOS：把 GUI 二进制封成 .app（双击可开、带图标），CLI 版仍单独放着
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            app="dist/docdl-gui.app"
+            mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+            cp "$gui_binary" "$app/Contents/MacOS/docdl-gui"
+            chmod +x "$app/Contents/MacOS/docdl-gui"
+            if [ -f assets/app.icns ]; then
+              cp assets/app.icns "$app/Contents/Resources/app.icns"
+            fi
+            cat > "$app/Contents/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>21cnjy Downloader</string>
+            <key>CFBundleDisplayName</key><string>21cnjy Downloader</string>
+            <key>CFBundleIdentifier</key><string>com.docdl.gui</string>
+            <key>CFBundleVersion</key><string>1.0.0</string>
+            <key>CFBundleShortVersionString</key><string>1.0.0</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleExecutable</key><string>docdl-gui</string>
+            <key>CFBundleIconFile</key><string>app.icns</string>
+            <key>NSHighResolutionCapable</key><true/>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
+          </dict>
+          </plist>
+          PLIST
+            # ad-hoc 签名：减少「已损坏」类提示（未公证，首次运行仍需右键 → 打开）
+            codesign --force --deep --sign - "$app" >/dev/null 2>&1 || true
+          fi
+          # 附上说明，用户解压后知道怎么用
           cat > dist/README.txt <<'EOF'
           21cnjy 文档下载器（Rust 版）
 
-          用法:
-            docdl <链接或ID> [-o 输出目录] [--mode pdf|image]
+          一、桌面窗口版（推荐）：双击运行
+            Windows:  docdl-gui.exe
+            macOS:    docdl-gui.app（首次运行：右键 → 打开；或先执行
+                      xattr -dr com.apple.quarantine docdl-gui.app）
+            Linux:    chmod +x docdl-gui && ./docdl-gui
+            窗口里填资源链接/ID、选择输出目录与模式，点「开始下载」；
+            首次使用先在窗口上方输入激活卡密并点「激活」。
 
-          示例:
-            docdl 26826679 -o downloads
-            docdl https://m.21cnjy.com/H/3/26826679.shtml --mode image
+          二、命令行版：docdl（Windows 为 docdl.exe）
+            docdl <链接或ID> [-o 输出目录] [--mode pdf|image] [-t auto|document|album|zujuan] [--limit N]
 
-          首次使用需要激活:
-            docdl --activate CNJY-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX
-            docdl --status
+            示例:
+              docdl 26826679 -o downloads
+              docdl https://m.21cnjy.com/H/3/26826679.shtml --mode image
+              docdl https://book.21cnjy.com/store/12345.shtml -t album --limit 5
+
+            首次使用需要激活:
+              docdl --activate CNJY-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX
+              docdl --status
 
           授权文件位置:
             Windows: %LOCALAPPDATA%\21cnjy-downloader\
@@ -207,7 +264,7 @@ jobs:
           EOF
           cd dist
           # macOS/Linux 的可执行位在 zip 里会丢，先 chmod 再压
-          chmod +x "${{ matrix.binary }}" 2>/dev/null || true
+          chmod +x "${{ matrix.binary }}" "${{ matrix.gui_binary }}" 2>/dev/null || true
           if command -v zip >/dev/null 2>&1; then
             zip -r "../${{ matrix.artifact }}" .
           else

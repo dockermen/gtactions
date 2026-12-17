@@ -17,7 +17,7 @@
 
 | 文件 | 触发 | 产物 |
 |---|---|---|
-| `.github/workflows/build-rust-client.yml` | push / 每周一 / 手动 | `docdl` 四平台 zip，挂 `rust-latest` Release |
+| `.github/workflows/build-rust-client.yml` | push / 每周一 / 手动 | `docdl`（CLI）+ `docdl-gui`（桌面窗口）四平台 zip，挂 `rust-latest` Release |
 
 ## Rust 客户端
 
@@ -57,7 +57,11 @@ Actions → Build Rust Client → Run workflow，可以指定：
 | macOS x64 | `docdl-macos-x64.zip` | Intel |
 | Linux x64 | `docdl-linux-x64.zip` | glibc 动态链接 |
 
-每个 zip 里含可执行文件 + `README.txt`（用法与授权文件路径）。
+每个 zip 里含两个可执行文件 + `README.txt`（用法与授权文件路径）：
+
+- `docdl` / `docdl.exe`：命令行版；
+- `docdl-gui` / `docdl-gui.exe`：桌面窗口版（egui/eframe，原生窗口，无需浏览器）；
+  macOS 包里额外封成 `docdl-gui.app`（带图标，ad-hoc 签名，双击运行）。
 
 ### 为什么本地编不出来
 
